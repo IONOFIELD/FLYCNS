@@ -2,8 +2,8 @@
  "data_dir": "data",
  "arms": {
   "p0_sugar_w040": {
-   "wall_s": 15.2,
-   "peak_memory_mb": 1791.0,
+   "wall_s": 21.4,
+   "peak_memory_mb": 1769.7,
    "n_lif": 170141,
    "n_recurrent": 6126736,
    "n_stimulated": 34,
@@ -12,8 +12,8 @@
    "v7a_cells": null
   },
   "sin_blind_w100": {
-   "wall_s": 13.2,
-   "peak_memory_mb": 1817.1,
+   "wall_s": 18.9,
+   "peak_memory_mb": 1801.3,
    "n_lif": 155970,
    "n_recurrent": 5851693,
    "n_stimulated": 14555,
@@ -42,8 +42,8 @@
    "v7a_cells": null
   },
   "csall_blind_w100": {
-   "wall_s": 6.8,
-   "peak_memory_mb": 1957.2,
+   "wall_s": 9.2,
+   "peak_memory_mb": 1934.5,
    "n_lif": 155970,
    "n_recurrent": 5851693,
    "n_stimulated": 14555,
@@ -52,8 +52,8 @@
    "v7a_cells": null
   },
   "v7a_csall_w100": {
-   "wall_s": 6.9,
-   "peak_memory_mb": 1993.1,
+   "wall_s": 10.2,
+   "peak_memory_mb": 1981.3,
    "n_lif": 169988,
    "n_recurrent": 6139738,
    "n_stimulated": 210,
