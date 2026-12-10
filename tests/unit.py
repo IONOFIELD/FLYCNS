@@ -438,23 +438,111 @@ def t_text_io_is_utf8():
     return not bad, "every text read/write is explicitly UTF-8" if not bad else f"add encoding='utf-8': {bad[:8]}"
 
 
-def t_token_file_formats(tmp):
-    """The token is read whether the file was saved as UTF-8, UTF-8 with BOM, or the UTF-16 that
-    PowerShell 5 writes for `echo token > file`."""
+def _install_keyring(get_password, set_password=None, writes=None):
+    """Put a fake keyring module in place. `writes` collects set_password calls."""
+    import types
+    mod = types.ModuleType("keyring")
+
+    def _set(*args, **kwargs):
+        if writes is not None:
+            writes.append(args)
+        if set_password is not None:
+            return set_password(*args, **kwargs)
+    mod.get_password = get_password
+    mod.set_password = _set
+    sys.modules["keyring"] = mod
+    return mod
+
+
+def t_neuprint_token(tmp):
+    """NEUPRINT_TOKEN, then NEUPRINT_APPLICATION_CREDENTIALS, then the OS keychain, then the legacy
+    file (read only, every Windows encoding, with a deprecation warning). Nothing set returns ''.
+    A missing keyring package or a backend that raises is skipped, and lookup never writes."""
+    import contextlib
+    import io
     from flycns import windows as W
-    saved_file, saved_env = W.TOKEN_FILE, os.environ.pop("NEUPRINT_TOKEN", None)
-    tok = "eyJhbGciOiJIUzI1NiJ9." + "x" * 60
+    env_tok, cred_tok = "env-" + "e" * 40, "cred-" + "c" * 40
+    chain_tok, file_tok = "chain-" + "k" * 40, "file-" + "f" * 40
+    saved_file = W.TOKEN_FILE
+    saved_env = {name: os.environ.pop(name, None) for name in W.TOKEN_ENV_VARS}
+    had_keyring = "keyring" in sys.modules
+    saved_keyring = sys.modules.get("keyring")
+    problems, writes = [], []
+
+    def note(flag, problem):
+        if not flag:
+            problems.append(problem)
+
     try:
-        results = []
+        W.TOKEN_FILE = tmp / "no_such_token"
+        sys.modules["keyring"] = None                                   # import keyring -> ImportError
+        note(W.neuprint_token() == "" and W.lookup_token() == ("", ""), "nothing set should be empty")
+
+        def boom(service, user):
+            raise RuntimeError("No recommended backend")
+        _install_keyring(boom, writes=writes)
+        try:
+            got = W.neuprint_token()
+        except Exception as ex:
+            got = "raised " + type(ex).__name__
+        note(got == "", "a missing keychain backend should be skipped")
+
+        formats = []
         for enc in ("utf-8", "utf-8-sig", "utf-16"):
-            W.TOKEN_FILE = tmp / f"tok_{enc}"
-            W.TOKEN_FILE.write_bytes((tok + "\r\n").encode(enc))
-            results.append(W.neuprint_token() == tok)
+            path = tmp / f"tok_{enc}"
+            raw = (file_tok + "\r\n").encode(enc)
+            path.write_bytes(raw)
+            W.TOKEN_FILE = path
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                got = W.neuprint_token()
+            warning = buf.getvalue()
+            formats.append(got == file_tok and "deprecated" in warning and str(path) in warning
+                           and file_tok not in warning and path.read_bytes() == raw)
+        note(all(formats), "legacy file formats or the deprecation warning")
+
+        W.TOKEN_FILE = tmp / "tok_utf-8"
+        _install_keyring(lambda service, user: "   " if (service, user) == (W.KEYCHAIN_SERVICE, W.KEYCHAIN_USERNAME) else None,
+                         writes=writes)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            got = W.neuprint_token()
+        note(got == file_tok and "deprecated" in buf.getvalue(), "a blank keychain entry should fall through to the file")
+
+        _install_keyring(lambda service, user: chain_tok if (service, user) == (W.KEYCHAIN_SERVICE, W.KEYCHAIN_USERNAME) else None,
+                         writes=writes)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            got, source = W.lookup_token()
+            also = W.neuprint_token()
+        note(got == chain_tok and also == chain_tok and source == "keyring" and buf.getvalue() == "",
+             "the keychain should beat the legacy file without a warning")
+
+        os.environ["NEUPRINT_TOKEN"] = "   "
+        os.environ["NEUPRINT_APPLICATION_CREDENTIALS"] = "  " + cred_tok + "\n"
+        got, source = W.lookup_token()
+        note(W.neuprint_token() == cred_tok and got == cred_tok and source == "NEUPRINT_APPLICATION_CREDENTIALS",
+             "NEUPRINT_APPLICATION_CREDENTIALS should be used when NEUPRINT_TOKEN is blank")
+
+        os.environ["NEUPRINT_TOKEN"] = "  " + env_tok + " "
+        got, source = W.lookup_token()
+        note(W.neuprint_token() == env_tok and source == "NEUPRINT_TOKEN",
+             "NEUPRINT_TOKEN should beat the other environment variable and the keychain")
+        note(writes == [], "token lookup must not write the keychain")
     finally:
         W.TOKEN_FILE = saved_file
-        if saved_env is not None:
-            os.environ["NEUPRINT_TOKEN"] = saved_env
-    return all(results), "UTF-8, UTF-8 with BOM and PowerShell UTF-16 all read" if all(results) else str(results)
+        for name, val in saved_env.items():
+            if val is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = val
+        if had_keyring:
+            sys.modules["keyring"] = saved_keyring
+        else:
+            sys.modules.pop("keyring", None)
+    return (not problems), ("env, then keychain, then a legacy file (UTF-8, BOM, UTF-16) with a warning; "
+                            "nothing set is empty; a missing keyring backend is skipped"
+                            if not problems else "; ".join(problems))
 
 
 # ------------------------------------------------------------------ audit 2026-10-11, section 4
@@ -1165,19 +1253,72 @@ def t_menu_guards(tmp):
 
 
 def t_token_private(tmp):
-    """The saved neuPrint token is readable by the current user only (mode 0600 on Linux and macOS; on
-    Windows no inherited access and only the user granted)."""
+    """save_token stores the token in the keychain and creates no file, including when keyring is missing
+    or its backend refuses. A legacy file the user already has is still locked to the current user."""
     from flycns import windows as W
-    f = W.save_token("x" * 40 + " \n", path=tmp / "tok")
+    stored = {}
+    had_keyring = "keyring" in sys.modules
+    saved_keyring = sys.modules.get("keyring")
+    dest = tmp / "must_not_exist"
+    home_before = W.TOKEN_FILE.read_bytes() if W.TOKEN_FILE.exists() else None
+    problems = []
+
+    def note(flag, problem):
+        if not flag:
+            problems.append(problem)
+
+    try:
+        def remember(service, user, password):
+            stored["call"] = (service, user, len(password), password == "x" * 40)
+        _install_keyring(lambda *a, **k: None, set_password=remember)
+        where = W.save_token("x" * 40 + " \n", path=dest)
+        note(where == W.KEYCHAIN_SERVICE and not dest.exists()
+             and stored.get("call") == (W.KEYCHAIN_SERVICE, W.KEYCHAIN_USERNAME, 40, True),
+             "save_token should store the stripped token in the keychain and create no file")
+
+        sys.modules["keyring"] = None
+        missing = False
+        try:
+            W.save_token("y" * 40, path=dest)
+        except RuntimeError as e:
+            missing = "not written to disk" in str(e) and "y" * 40 not in str(e)
+        note(missing and not dest.exists(), "a missing keyring package should refuse to save and write nothing")
+
+        def refuse(service, user, password):
+            raise RuntimeError("backend down " + password)
+        _install_keyring(lambda *a, **k: None, set_password=refuse)
+        backend = False
+        try:
+            W.save_token("z" * 40, path=dest)
+        except RuntimeError as e:
+            backend = "not written to disk" in str(e) and "z" * 40 not in str(e)
+        note(backend and not dest.exists(), "a refusing keychain backend should write nothing")
+        home_after = W.TOKEN_FILE.read_bytes() if W.TOKEN_FILE.exists() else None
+        note(home_before == home_after, "save_token must not create or change the legacy token file")
+    finally:
+        if had_keyring:
+            sys.modules["keyring"] = saved_keyring
+        else:
+            sys.modules.pop("keyring", None)
+
+    legacy = tmp / "legacy_tok"
+    legacy.write_text("x" * 40, encoding="utf-8")
+    ok_perm, why = W.restrict_token_file(legacy)
     if os.name != "nt":
-        mode = f.stat().st_mode & 0o777
-        ok = mode == 0o600 and f.read_text(encoding="utf-8") == "x" * 40
-        return ok, f"token file mode {oct(mode)}" + ("" if ok else " (want 0o600)")
-    out = subprocess.run(["icacls", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-    user = os.environ.get("USERNAME", "")
-    others = [w for w in ("Everyone", "BUILTIN\\Users", "Authenticated Users", "(I)") if w in out]
-    ok = bool(user) and user.lower() in out.lower() and not others
-    return ok, ("only the current user has access; nothing inherited" if ok else f"icacls: {out.strip()[:300]}")
+        mode = legacy.stat().st_mode & 0o777
+        perm = ok_perm and mode == 0o600 and legacy.read_text(encoding="utf-8") == "x" * 40
+        if not perm:
+            problems.append(f"legacy file mode {oct(mode)} ({why})")
+    else:
+        out = subprocess.run(["icacls", str(legacy)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace").stdout
+        user = os.environ.get("USERNAME", "")
+        others = [w for w in ("Everyone", "BUILTIN\\Users", "Authenticated Users", "(I)") if w in out]
+        perm = ok_perm and bool(user) and user.lower() in out.lower() and not others
+        if not perm:
+            problems.append(f"icacls: {out.strip()[:200]}")
+    return (not problems), ("keychain only; nothing written to disk; a legacy file stays private to the user"
+                            if not problems else "; ".join(problems))
 
 
 _FP_RUN = """
@@ -1348,7 +1489,7 @@ def run_all():
                          ("every scored check has a role", t_every_check_has_a_role),
                          ("every file parses on this Python", t_all_sources_parse),
                          ("text I/O is explicitly UTF-8", t_text_io_is_utf8),
-                         ("token read in every Windows format", lambda: t_token_file_formats(tmp)),
+                         ("neuPrint token: env, keychain, legacy file", lambda: t_neuprint_token(tmp)),
                          ("both engines give identical spikes", t_engines_identical),
                          ("stimulus choice keeps excitability", t_stimulus_choice_keeps_excitability),
                          ("peptide acts from a stimulated source", t_peptide_reaches_targets),
@@ -1378,7 +1519,7 @@ def run_all():
                          ("phase-1b parts are the rerun jobs", t_phase1b_parts_match_rerun_jobs),
                          ("phase-1b laterality and VNC group", t_phase1b_laterality_and_vnc_group),
                          ("menu input guards", lambda: t_menu_guards(tmp)),
-                         ("token file is private", lambda: t_token_private(tmp)),
+                         ("token stays in the keychain", lambda: t_token_private(tmp)),
                          ("messages use neutral wording", t_neutral_wording)]:
             try:
                 ok, msg = fn()
