@@ -13,7 +13,9 @@ Steps:
   3. the simulation engine: compiled if the Microsoft C++ Build Tools are present, otherwise the
      pure-Python engine (same results, slower); offers to install the Build Tools with winget
   4. --check: the regression test, then stop
-  5. the neuPrint token: asked once, saved to %USERPROFILE%\\.neuprint_token
+  5. the neuPrint token: asked once and kept in Windows Credential Manager, through the optional
+     `keyring` package (requirements-optional.txt; setup offers to install it). A token in the legacy
+     plain-text file %USERPROFILE%\\.neuprint_token is still read, with a warning, and never written
   6. the connectome (skipped if already present), annotations, each neuron's neuropil membership
      (the anatomical SEZ), the stimulus audit, and the data fingerprint: written to
      data\\MANIFEST.json the first time, verified every time after
@@ -173,25 +175,13 @@ def step_check():
 
 
 def step_token():
+    """Runs in the environment's own Python, where the optional `keyring` package is (or gets) installed:
+    this script itself runs under whichever Python started it."""
     say("[5/6] neuPrint token")
-    if W.neuprint_token():
-        where = "the NEUPRINT_TOKEN environment variable" if os.environ.get("NEUPRINT_TOKEN", "").strip() else W.TOKEN_FILE
-        say(f"  found ({where})")
-        if W.TOKEN_FILE.exists():
-            ok, why = W.restrict_token_file()     # a file saved before this check existed may be readable by others
-            if not ok:
-                say(f"  WARNING: could not restrict {W.TOKEN_FILE} to your user only: {why}")
-        return
-    if QUIET:
-        sys.exit(f"  no token at {W.TOKEN_FILE}; run {SETUP} once by hand to save it")
-    say("  The connectome is downloaded from neuPrint, which needs a free personal token:")
-    say("    1. open https://neuprint.janelia.org and log in with Google")
-    say("    2. click your account (top right), then Account, and copy the token")
-    import getpass
-    tok = getpass.getpass("  paste the token here (it will not be shown) and press Enter: ")
-    if len("".join(tok.split())) < 40:
-        sys.exit(f"  that does not look like a token; run {SETUP} again")
-    say(f"  saved to {W.save_token(tok)}")
+    code = vpy("-c", "import sys; from flycns.windows import console, token_setup; console(); "
+                     f"sys.exit(token_setup(quiet={QUIET!r}))")
+    if code != 0:
+        sys.exit(code)
 
 
 def data_pinned():
