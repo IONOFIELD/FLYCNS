@@ -442,8 +442,10 @@ Not changed, with the reason:
   test is coarse; row identity is reported): stated, not changed.
 
 ### D11. Preflight and build probe on the pinned data (21 Nov; no simulation)
-Records: `results/gen7_synapse/preflight.json` and `probe.json`, written by the cloud job `g7-preflight`
-(Actions run 37, script at commit 33aae64). Claude B's laptop run of the same preflight gave the same numbers.
+Records: `results/gen7_synapse/preflight.json` and `probe.json`, written by the cloud job `g7-preflight`.
+First run: Actions run 37, script at 33aae64. Re-run on 9 Dec 2026 at 3dcc07a (run 38), which is what is
+committed: every data number is unchanged; only the design block (83 parts, 60 conditional) and the build
+times differ. Claude B's laptop run of the same preflight gave the same numbers.
 
 - **The fix.** 20,428 connections and 253,733 synapses are signed, from 715 cells; 23 cells join the network;
   nothing is removed. Excitatory: 111,043 synapses (all acetylcholine). Inhibitory: 142,690 (glutamate 83,081,
