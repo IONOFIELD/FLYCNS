@@ -6,6 +6,7 @@ needs no connectome and no network. Run by tests/regression.py, or alone:
 
     python tests/unit.py
 """
+import ast
 import json
 import os
 import re
@@ -438,23 +439,179 @@ def t_text_io_is_utf8():
     return not bad, "every text read/write is explicitly UTF-8" if not bad else f"add encoding='utf-8': {bad[:8]}"
 
 
+class _FakeKeyring:
+    """Stands in for the optional `keyring` package: a dict, or a store that always fails."""
+    def __init__(self, broken=False):
+        self.items, self.broken = {}, broken
+
+    def get_password(self, service, user):
+        if self.broken:
+            raise RuntimeError("no usable backend")
+        return self.items.get((service, user))
+
+    def set_password(self, service, user, value):
+        if self.broken:
+            raise RuntimeError("no usable backend")
+        self.items[(service, user)] = value
+
+    def delete_password(self, service, user):
+        self.items.pop((service, user), None)
+
+
+def _token_sandbox(W, tmp, name):
+    """Point the token helpers at a scratch file, no keyring and no environment token; returns a restore()."""
+    saved = (W.TOKEN_FILE, W.keyring, os.environ.pop("NEUPRINT_TOKEN", None), dict(W._DONE), sys.stderr)
+    W.TOKEN_FILE, W.keyring = tmp / name, None
+    W._DONE.pop("legacy_warning", None)
+
+    def restore():
+        W.TOKEN_FILE, W.keyring = saved[0], saved[1]
+        W._DONE.clear()
+        W._DONE.update(saved[3])
+        sys.stderr = saved[4]
+        os.environ.pop("NEUPRINT_TOKEN", None)
+        if saved[2] is not None:
+            os.environ["NEUPRINT_TOKEN"] = saved[2]
+    return restore
+
+
 def t_token_file_formats(tmp):
-    """The token is read whether the file was saved as UTF-8, UTF-8 with BOM, or the UTF-16 that
-    PowerShell 5 writes for `echo token > file`."""
+    """Without keyring the legacy token file is read, whether it was saved as UTF-8, UTF-8 with BOM, or the
+    UTF-16 that PowerShell 5 writes for `echo token > file`; the warning is shown once and never holds the token."""
+    import io
     from flycns import windows as W
-    saved_file, saved_env = W.TOKEN_FILE, os.environ.pop("NEUPRINT_TOKEN", None)
+    restore = _token_sandbox(W, tmp, "tok")
     tok = "eyJhbGciOiJIUzI1NiJ9." + "x" * 60
     try:
         results = []
+        sys.stderr = err = io.StringIO()
         for enc in ("utf-8", "utf-8-sig", "utf-16"):
             W.TOKEN_FILE = tmp / f"tok_{enc}"
             W.TOKEN_FILE.write_bytes((tok + "\r\n").encode(enc))
             results.append(W.neuprint_token() == tok)
+        said = err.getvalue()
+        warned = said.count("WARNING") == 1 and "plain-text file" in said and "keyring" in said and tok not in said
+        W.TOKEN_FILE = tmp / "tok_absent"
+        none = W.token_source() == ("", "")
     finally:
-        W.TOKEN_FILE = saved_file
-        if saved_env is not None:
-            os.environ["NEUPRINT_TOKEN"] = saved_env
-    return all(results), "UTF-8, UTF-8 with BOM and PowerShell UTF-16 all read" if all(results) else str(results)
+        restore()
+    ok = all(results) and warned and none
+    return ok, ("UTF-8, UTF-8 with BOM and PowerShell UTF-16 all read; the legacy-file warning is shown once and "
+                "does not contain the token" if ok else f"read {results}, warned {warned}, none {none}")
+
+
+def t_token_keyring(tmp):
+    """The token comes from NEUPRINT_TOKEN, else the credential store (optional `keyring`), else the legacy
+    file with a warning. A store that fails, or no keyring at all, falls through to the file. Saving goes to
+    the store only: no file is ever written. `keyring` is imported optionally and is not in the lock."""
+    import io
+    from flycns import windows as W
+    restore = _token_sandbox(W, tmp, "tok_kr")
+    a, b, c = ("A" * 50, "B" * 50, "C" * 50)
+    try:
+        sys.stderr = err = io.StringIO()
+        W.TOKEN_FILE.write_text(c + "\n", encoding="utf-8")
+        before = W.TOKEN_FILE.read_bytes()
+        no_keyring = W.token_source() == ("file", c) and "WARNING" in err.getvalue() and not W.save_token(a)
+        W.keyring = fake = _FakeKeyring()
+        W._DONE.pop("legacy_warning", None)
+        sys.stderr = err = io.StringIO()
+        empty_store = W.token_source() == ("file", c) and "holds no token" in err.getvalue()
+        saved = W.save_token(" " + b + " \n") and fake.items == {(W.KEYRING_SERVICE, W.KEYRING_USER): b}
+        sys.stderr = err = io.StringIO()
+        W._DONE.pop("legacy_warning", None)
+        from_store = W.token_source() == ("keyring", b) and err.getvalue() == ""
+        os.environ["NEUPRINT_TOKEN"] = a
+        from_env = W.token_source() == ("env", a)
+        os.environ.pop("NEUPRINT_TOKEN")
+        loaded = W.load_token_into_env() and os.environ.pop("NEUPRINT_TOKEN") == b
+        forgot = W.forget_token() and W.token_source(warn=False) == ("file", c)
+        W.keyring = _FakeKeyring(broken=True)
+        sys.stderr = err = io.StringIO()
+        W._DONE.pop("legacy_warning", None)
+        broken = W.token_source() == ("file", c) and "WARNING" in err.getvalue() and not W.save_token(a)
+        untouched = W.TOKEN_FILE.read_bytes() == before and sorted(p.name for p in tmp.glob("tok_kr*")) == ["tok_kr"]
+        W.TOKEN_FILE.unlink()
+        nothing = W.token_source() == ("", "")
+    finally:
+        restore()
+    src = (ROOT / "flycns/windows.py").read_text(encoding="utf-8")
+    optional = any(isinstance(n, ast.Try) and any(isinstance(x, ast.Import) and x.names[0].name == "keyring" for x in n.body)
+                   and any(isinstance(h.type, ast.Name) and h.type.id == "ImportError" for h in n.handlers)
+                   for n in ast.parse(src).body)
+    hard = [n.lineno for n in ast.parse(src).body if isinstance(n, (ast.Import, ast.ImportFrom))
+            and any(x.name.split(".")[0] == "keyring" for x in n.names)]
+    names = lambda f: {ln.split("==")[0].split("#")[0].strip().lower()                           # noqa: E731
+                       for ln in (ROOT / f).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith((" ", "#"))}
+    files = ("keyring" not in names("requirements.lock") and "keyring" not in names("requirements.txt")
+             and "keyring" in names("requirements-optional.txt"))
+    checks = dict(no_keyring=no_keyring, empty_store=empty_store, saved=saved, from_store=from_store, from_env=from_env,
+                  loaded=loaded, forgot=forgot, broken=broken, untouched=untouched, nothing=nothing,
+                  optional_import=optional and not hard, files=files)
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, ("order NEUPRINT_TOKEN > credential store > legacy file; no keyring or a failing store falls "
+                     "through to the file with the warning; saving never writes a file; keyring is an optional "
+                     "import, absent from requirements.lock" if not bad else f"failed: {bad}")
+
+
+def t_token_setup_step(tmp):
+    """Setup's token step (flycns.windows.token_setup), with the prompts answered by the test: a new token goes
+    to the credential store; a token in the legacy file is moved there and the file deleted only on a yes;
+    without keyring, and with the install declined, nothing is asked for or written and the warning is shown."""
+    import builtins
+    import getpass
+    import io
+    from flycns import windows as W
+    restore = _token_sandbox(W, tmp, "tok_setup")
+    saved = (builtins.input, getpass.getpass, W.install_keyring, sys.stdout)
+    tok, asked = "T" * 50, []
+    try:
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+        answers = []
+        builtins.input = lambda q="": (asked.append(q), answers.pop(0))[1]
+        getpass.getpass = lambda q="": (asked.append("TOKEN?"), tok + "\n")[1]
+        W.install_keyring = lambda: False
+        # 1. no token, no keyring, unattended: exit 1, nothing asked
+        quiet = W.token_setup(quiet=True) == 1 and not asked
+        # 2. no token, no keyring, install declined: exit 1, the token is never asked for
+        answers[:] = ["n"]
+        declined = W.token_setup() == 1 and "TOKEN?" not in asked and not W.TOKEN_FILE.exists()
+        # 3. no token, keyring present: asked once, stored, nothing on disk
+        W.keyring = fake = _FakeKeyring()
+        asked.clear()
+        new = (W.token_setup() == 0 and asked == ["TOKEN?"] and fake.items == {(W.KEYRING_SERVICE, W.KEYRING_USER): tok}
+               and not W.TOKEN_FILE.exists())
+        # 4. found in the store: nothing asked
+        asked.clear()
+        found = W.token_setup() == 0 and not asked
+        # 5. only in the legacy file, keyring present, answer no: file kept; answer yes: moved and deleted
+        fake.items.clear()
+        W.TOKEN_FILE.write_text(tok, encoding="utf-8")
+        answers[:] = ["n"]
+        kept = W.token_setup() == 0 and W.TOKEN_FILE.exists() and not fake.items
+        answers[:] = ["y"]
+        moved = W.token_setup() == 0 and not W.TOKEN_FILE.exists() and W.token_source() == ("keyring", tok)
+        # 6. only in the legacy file, no keyring, install declined: file kept, the warning shown, exit 0
+        fake.items.clear()
+        W.keyring = None
+        W.TOKEN_FILE.write_text(tok, encoding="utf-8")
+        answers[:] = ["n"]
+        sys.stderr = err = io.StringIO()
+        legacy = W.token_setup() == 0 and W.TOKEN_FILE.read_text(encoding="utf-8") == tok and "WARNING" in err.getvalue()
+        # 7. a store that refuses the token: the file is kept
+        W.keyring = _FakeKeyring(broken=True)
+        answers[:] = ["y"]
+        refused = W.token_setup() == 0 and W.TOKEN_FILE.exists()
+        printed = tok not in sys.stdout.getvalue() and tok not in err.getvalue()
+    finally:
+        builtins.input, getpass.getpass, W.install_keyring, sys.stdout = saved
+        restore()
+    checks = dict(quiet=quiet, declined=declined, new=new, found=found, kept=kept, moved=moved, legacy=legacy,
+                  refused=refused, token_never_printed=printed)
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, ("a new token is stored in the credential store; a legacy file is moved only on a yes and kept if "
+                     "the store refuses; without keyring nothing is written and the warning is shown; the token is "
+                     "never printed" if not bad else f"failed: {bad}")
 
 
 # ------------------------------------------------------------------ audit 2026-10-11, section 4
@@ -1165,10 +1322,15 @@ def t_menu_guards(tmp):
 
 
 def t_token_private(tmp):
-    """The saved neuPrint token is readable by the current user only (mode 0600 on Linux and macOS; on
-    Windows no inherited access and only the user granted)."""
+    """A legacy neuPrint token file is made readable by the current user only (mode 0600 on Linux and macOS;
+    on Windows no inherited access and only the user granted), and its content is left as it was."""
     from flycns import windows as W
-    f = W.save_token("x" * 40 + " \n", path=tmp / "tok")
+    f = tmp / "tok"
+    f.write_text("x" * 40, encoding="utf-8")
+    os.chmod(f, 0o644)
+    restricted, why = W.restrict_token_file(f)
+    if not restricted:
+        return False, f"restrict_token_file: {why}"
     if os.name != "nt":
         mode = f.stat().st_mode & 0o777
         ok = mode == 0o600 and f.read_text(encoding="utf-8") == "x" * 40
@@ -1349,6 +1511,8 @@ def run_all():
                          ("every file parses on this Python", t_all_sources_parse),
                          ("text I/O is explicitly UTF-8", t_text_io_is_utf8),
                          ("token read in every Windows format", lambda: t_token_file_formats(tmp)),
+                         ("token: keyring is optional, the legacy file is read-only", lambda: t_token_keyring(tmp)),
+                         ("token: setup step", lambda: t_token_setup_step(tmp)),
                          ("both engines give identical spikes", t_engines_identical),
                          ("stimulus choice keeps excitability", t_stimulus_choice_keeps_excitability),
                          ("peptide acts from a stimulated source", t_peptide_reaches_targets),

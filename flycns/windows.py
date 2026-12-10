@@ -5,9 +5,12 @@ Windows platform layer. flycns runs on Windows; this module is the one place tha
   codegen_target()     the simulation engine: compiled ("cython", needs the free Microsoft C++
                        Build Tools) when a compiler works, else pure-Python ("numpy", slower,
                        same equations). FLYCNS_CODEGEN=cython|numpy forces one.
-  neuprint_token()     the neuPrint token from NEUPRINT_TOKEN or %USERPROFILE%\\.neuprint_token,
-                       read robustly (a file written by PowerShell's `echo > file` is UTF-16)
-  save_token()         writes that file readable by the current user only (restrict_token_file)
+  neuprint_token()     the neuPrint token: NEUPRINT_TOKEN, else the operating system's credential store
+                       (Windows Credential Manager) through the optional `keyring` package, else the
+                       legacy plain-text file %USERPROFILE%\\.neuprint_token, with a warning
+  save_token()         stores the token in the credential store. The legacy file is only ever read
+                       (robustly: a file written by PowerShell's `echo > file` is UTF-16), never written
+  token_setup()        setup's token step: find, ask for, store, or move the token
   keep_awake()         stop Windows sleeping during a long run (released when the process exits)
   open_path(p)         open a file or URL with its default Windows app
   unencoded_text_io()  finds text file I/O without an explicit encoding (used by the tests: on
@@ -18,7 +21,14 @@ import os
 import sys
 from pathlib import Path
 
-TOKEN_FILE = Path.home() / ".neuprint_token"
+try:                        # optional (requirements-optional.txt): the operating system's credential store.
+    import keyring          # Not in requirements.lock: the reference environment does not need it
+except ImportError:
+    keyring = None
+
+TOKEN_FILE = Path.home() / ".neuprint_token"        # legacy plain-text location: read, never written
+KEYRING_SERVICE, KEYRING_USER = "flycns", "neuprint_token"
+OPTIONAL_REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements-optional.txt"
 _DONE = {}
 
 
@@ -70,12 +80,24 @@ def codegen_target():
     return target
 
 
-def neuprint_token():
-    """Token from NEUPRINT_TOKEN, else from the token file. Handles UTF-8, UTF-8 with BOM and the
-    UTF-16 that PowerShell 5's `echo x > file` writes. Returns '' if none."""
-    tok = os.environ.get("NEUPRINT_TOKEN", "").strip()
-    if tok:
-        return tok
+def store_name():
+    return "Windows Credential Manager" if os.name == "nt" else "the system keyring"
+
+
+def _store_get():
+    """The token from the credential store, or '' if keyring is not installed, has no usable backend
+    (for example a server without a desktop session), or holds no token. Never raises."""
+    if keyring is None:
+        return ""
+    try:
+        return "".join((keyring.get_password(KEYRING_SERVICE, KEYRING_USER) or "").split())
+    except Exception:
+        return ""
+
+
+def _file_get():
+    """The token from the legacy plain-text file, or ''. Handles UTF-8, UTF-8 with BOM and the UTF-16 that
+    PowerShell 5's `echo x > file` writes."""
     if not TOKEN_FILE.exists():
         return ""
     raw = TOKEN_FILE.read_bytes()
@@ -87,25 +109,67 @@ def neuprint_token():
     return ""
 
 
-def save_token(token, path=None):
-    """Write the token readable by the current user only: created with mode 0600 on Linux and macOS; on
-    Windows, inherited permissions are removed and only the current user is granted access (icacls)."""
-    path = Path(path or TOKEN_FILE)
+def legacy_warning():
+    """What is said when the token comes from the plain-text file. Never contains the token."""
+    why = ("the optional `keyring` package is not installed" if keyring is None else
+           f"{store_name()} holds no token (or cannot be reached)")
+    setup = "setup.cmd" if os.name == "nt" else "python3 scripts/setup.py"
+    return (f"[token] WARNING: the neuPrint token was read from the plain-text file {TOKEN_FILE}\n"
+            f"        ({why}). That file is a legacy location: it is still read, never written.\n"
+            f"        Run {setup} to move the token into {store_name()}.")
+
+
+def token_source(warn=True):
+    """(source, token): source is 'env' (NEUPRINT_TOKEN), 'keyring' (the credential store), 'file' (the legacy
+    plain-text file; the warning is printed once per process unless warn=False) or '' when there is none."""
+    tok = os.environ.get("NEUPRINT_TOKEN", "").strip()
+    if tok:
+        return "env", tok
+    tok = _store_get()
+    if tok:
+        return "keyring", tok
+    tok = _file_get()
+    if tok:
+        if warn and not _DONE.get("legacy_warning"):
+            _DONE["legacy_warning"] = True
+            print(legacy_warning(), file=sys.stderr, flush=True)
+        return "file", tok
+    return "", ""
+
+
+def neuprint_token():
+    """The neuPrint token, or '' if none: NEUPRINT_TOKEN, else the credential store (if `keyring` is installed),
+    else the legacy plain-text file, with a warning."""
+    return token_source()[1]
+
+
+def save_token(token):
+    """Store the token in the operating system's credential store and read it back. Returns True if it is
+    there afterwards; False if keyring is not installed or the store cannot be used. Never writes a file."""
     data = "".join(token.split())
-    if os.name == "nt":
-        path.write_text(data, encoding="utf-8")
-    else:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-    ok, why = restrict_token_file(path)
-    if not ok:
-        print(f"[token] WARNING: could not restrict {path} to your user only: {why}", file=sys.stderr)
-    return path
+    if keyring is None or not data:
+        return False
+    try:
+        keyring.set_password(KEYRING_SERVICE, KEYRING_USER, data)
+    except Exception:
+        return False
+    return _store_get() == data
+
+
+def forget_token():
+    """Remove the token from the credential store (the legacy file is left alone). True if none is left."""
+    if keyring is None:
+        return True
+    try:
+        keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
+    except Exception:
+        pass
+    return not _store_get()
 
 
 def restrict_token_file(path=None):
-    """Make the token file readable by the current user only. Returns (ok, why). Safe to repeat."""
+    """Make the legacy token file readable by the current user only (its content is not touched).
+    Returns (ok, why). Safe to repeat."""
     path = Path(path or TOKEN_FILE)
     if not path.exists():
         return True, "no token file"
@@ -131,6 +195,100 @@ def load_token_into_env():
     if tok:
         os.environ["NEUPRINT_TOKEN"] = tok
     return bool(tok)
+
+
+def _ask_yes(question, default=True):
+    ans = input(f"{question} {'[Y/n]' if default else '[y/N]'} ").strip().lower()
+    return default if not ans else ans.startswith("y")
+
+
+def install_keyring():
+    """pip-install the optional `keyring` package into this environment, without moving any pinned package
+    (the lock is passed as a constraint where the environment is the pinned one). True if it then imports."""
+    global keyring
+    import importlib
+    import subprocess
+    cmd = [sys.executable, "-m", "pip", "install", "-q", "-r", str(OPTIONAL_REQUIREMENTS)]
+    lock = OPTIONAL_REQUIREMENTS.with_name("requirements.lock")
+    if sys.version_info >= (3, 12) and lock.exists():        # scripts/setup.py pins from Python 3.12
+        cmd += ["-c", str(lock)]
+    if subprocess.run(cmd).returncode != 0:
+        return False
+    try:
+        importlib.invalidate_caches()
+        keyring = importlib.import_module("keyring")
+    except ImportError:
+        keyring = None
+    return keyring is not None
+
+
+def token_setup(quiet=False):
+    """Setup's token step. Finds the token; if there is none, asks for it once and stores it in the credential
+    store; if it is only in the legacy plain-text file, offers to move it. Offers to install `keyring` when it
+    is missing. quiet: never prompt (CI, unattended runs). Returns a process exit code."""
+    setup = ".\\setup.cmd" if os.name == "nt" else "python3 scripts/setup.py"
+    say = lambda m="": print(m, flush=True)                                # noqa: E731
+    src, tok = token_source(warn=False)
+
+    def have_store():
+        if keyring is not None:
+            return True
+        if quiet:
+            return False
+        say(f"  The token is kept in {store_name()}, which needs the small optional package `keyring`.")
+        if not _ask_yes("  Install keyring now? (it is not part of the pinned reference environment)"):
+            return False
+        ok = install_keyring()
+        say("  installed" if ok else "  keyring could not be installed; see the messages above")
+        return ok
+
+    if src == "env":
+        say("  found (the NEUPRINT_TOKEN environment variable)")
+        return 0
+    if src == "keyring":
+        say(f"  found ({store_name()})")
+        if TOKEN_FILE.exists() and not quiet and _ask_yes(
+                f"  A legacy plain-text copy still exists at {TOKEN_FILE}. Delete it?", default=False):
+            TOKEN_FILE.unlink()
+            say("  deleted")
+        return 0
+    if src == "file":
+        say(f"  found (legacy plain-text file {TOKEN_FILE})")
+        ok, why = restrict_token_file()       # a file saved before this check existed may be readable by others
+        if not ok:
+            say(f"  WARNING: could not restrict {TOKEN_FILE} to your user only: {why}")
+        if quiet or not have_store():
+            print(legacy_warning(), file=sys.stderr, flush=True)
+            return 0
+        if _ask_yes(f"  Move the token into {store_name()} and delete the plain-text file?"):
+            if save_token(tok):
+                TOKEN_FILE.unlink()
+                say(f"  moved to {store_name()}; the file is deleted")
+            else:
+                say(f"  WARNING: {store_name()} did not accept the token; the file is kept and still used")
+        return 0
+    if quiet:
+        say(f"  no token found; run {setup} once by hand to store it, or set NEUPRINT_TOKEN")
+        return 1
+    say("  The connectome is downloaded from neuPrint, which needs a free personal token:")
+    say("    1. open https://neuprint.janelia.org and log in with Google")
+    say("    2. click your account (top right), then Account, and copy the token")
+    if not have_store():
+        say("  Without keyring the token cannot be stored (flycns no longer writes it to a plain-text file).")
+        say(f"  Either run {setup} again and accept, or set the NEUPRINT_TOKEN environment variable before")
+        say(f"  running {setup}.")
+        return 1
+    import getpass
+    tok = getpass.getpass("  paste the token here (it will not be shown) and press Enter: ")
+    if len("".join(tok.split())) < 40:
+        say(f"  that does not look like a token; run {setup} again")
+        return 1
+    if not save_token(tok):
+        say(f"  {store_name()} did not accept the token. Set the NEUPRINT_TOKEN environment variable instead,")
+        say(f"  then run {setup} again.")
+        return 1
+    say(f"  stored in {store_name()}")
+    return 0
 
 
 def keep_awake():

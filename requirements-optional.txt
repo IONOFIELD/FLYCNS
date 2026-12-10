@@ -1,0 +1,9 @@
+# Optional extras. Nothing here is needed to run a simulation, and nothing here is part of the pinned
+# reference environment (requirements.lock, which is generated from requirements.txt and hashed into every
+# registration). setup.cmd offers to install these; by hand:
+#   .venv\Scripts\python.exe -m pip install -r requirements-optional.txt -c requirements.lock
+#
+# keyring: keeps the neuPrint token in the operating system's credential store (Windows Credential Manager)
+#          instead of a plain-text file. Without it, flycns reads NEUPRINT_TOKEN or the legacy file
+#          %USERPROFILE%\.neuprint_token and says so.
+keyring
