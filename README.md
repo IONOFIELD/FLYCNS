@@ -140,10 +140,11 @@ engine runs with identical results, about 4 times slower.
     python3 scripts/setup.py              # asks for the neuPrint token once, then downloads the data
     .venv/bin/python fly.py               # the menu
 
-- The token is stored in the OS keychain (Python `keyring`, service `neuprint.janelia.org`, username
-  `token`) and is never written to disk. `NEUPRINT_TOKEN`, then `NEUPRINT_APPLICATION_CREDENTIALS`,
-  overrides the keychain. A legacy `~/.neuprint_token` file is still read, with a deprecation warning,
-  and is not rewritten. `keyring` is optional; without it, set `NEUPRINT_TOKEN`.
+- Setup installs `keyring` into the project's `.venv` (it is not part of the pinned `requirements.lock`)
+  and stores the token with that interpreter. The token goes to the OS keychain (service
+  `neuprint.janelia.org`, username `token`) and is never written to disk. `NEUPRINT_TOKEN`, then
+  `NEUPRINT_APPLICATION_CREDENTIALS`, overrides the keychain. A legacy `~/.neuprint_token` file is still
+  read, with a deprecation warning, and is not rewritten.
 - **Updating:** `git pull`, then `python3 scripts/setup.py`.
 - Keeping the computer awake during long runs is Windows-only; on Linux and macOS use your system's own
   setting (for example `caffeinate` on macOS) for menu options 7 and 51.

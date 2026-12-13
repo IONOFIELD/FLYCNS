@@ -8,12 +8,13 @@ macOS; safe to run again at any time.
 
 Steps:
   1. .venv with every package pinned (requirements.lock) on Python 3.12 or newer; on 3.10 and 3.11
-     the newest compatible packages (requirements.txt), with a notice
+     the newest compatible packages (requirements.txt), with a notice. keyring is then installed into
+     that .venv on its own (it is not in the pinned lock)
   2. git (needed so every result can be traced to a commit); offers to install it with winget
   3. the simulation engine: compiled if the Microsoft C++ Build Tools are present, otherwise the
      pure-Python engine (same results, slower); offers to install the Build Tools with winget
   4. --check: the regression test, then stop
-  5. the neuPrint token: asked once, stored in the OS keychain (never written to disk)
+  5. the neuPrint token: asked once, stored in the OS keychain by the .venv interpreter (stdin, never a file)
   6. the connectome (skipped if already present), annotations, each neuron's neuropil membership
      (the anatomical SEZ), the stimulus audit, and the data fingerprint: written to
      data\\MANIFEST.json the first time, verified every time after
@@ -125,6 +126,12 @@ def step_environment():
             sys.exit("  package installation failed (requirements.txt); see the messages above")
         say("  NOTE: below Python 3.12 packages are NOT pinned. It works, but for the reference environment\n"
             "        install Python 3.12 and run setup.cmd again (the .venv folder is rebuilt automatically).")
+    # keyring is not in requirements.lock (that file is part of the frozen model). The 3.10/3.11 path
+    # also lists it in requirements.txt; this step is what puts it in the reference environment.
+    if vpy("-m", "pip", "install", "-q", "keyring") != 0:
+        sys.exit("  could not install keyring into the .venv folder. The neuPrint token is stored in the "
+                 "OS keychain by that interpreter and was not written to disk.")
+    say("  keyring installed into the .venv folder (not part of the pinned model)")
     for d in ("data", "results"):
         (ROOT / d).mkdir(exist_ok=True)
 
@@ -173,6 +180,31 @@ def step_check():
     sys.exit(code)
 
 
+def store_token_via_venv(token):
+    """Store the token with the .venv interpreter, which is where keyring is installed.
+
+    The token is sent on that process's stdin and is never placed in argv or written to a file.
+    Raises RuntimeError when the interpreter is missing or the keychain refuses the write. The
+    message does not contain the token."""
+    raw = str(token)
+    data = "".join(raw.split())
+    if not data:
+        raise RuntimeError("refusing to store an empty neuPrint token; nothing was written to disk")
+    if not VENV_PY.exists():
+        raise RuntimeError("the .venv interpreter is missing, so the neuPrint token was not saved "
+                           "and was not written to disk")
+    code = ("import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from flycns.windows import save_token\n"
+            "save_token(sys.stdin.read())\n")
+    r = subprocess.run([str(VENV_PY), "-c", code, str(ROOT)], input=raw, capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        detail = W._scrub((r.stderr or "") + (r.stdout or ""), raw)
+        detail = W._scrub(detail, data).strip()[:400] or "the .venv interpreter could not store the token"
+        raise RuntimeError(f"{detail}; it was not written to disk")
+
+
 def step_token():
     say("[5/6] neuPrint token")
     _tok, source = W.lookup_token()
@@ -200,11 +232,11 @@ def step_token():
     if len("".join(tok.split())) < 40:
         sys.exit(f"  that does not look like a token; run {SETUP} again")
     try:
-        W.save_token(tok)
+        store_token_via_venv(tok)
     except RuntimeError as e:
         sys.exit(f"  {e}\n  The token was not written to a file. Set NEUPRINT_TOKEN and run {SETUP} again.")
-    say(f"  saved in the OS keychain (service {W.KEYCHAIN_SERVICE}, username {W.KEYCHAIN_USERNAME}); "
-        "not written to disk")
+    say(f"  saved in the OS keychain (service {W.KEYCHAIN_SERVICE}, username {W.KEYCHAIN_USERNAME}) "
+        "by the .venv interpreter; not written to disk")
 
 
 def data_pinned():

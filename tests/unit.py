@@ -1321,6 +1321,101 @@ def t_token_private(tmp):
                             if not problems else "; ".join(problems))
 
 
+_VEN_KEYRING = """\
+import hashlib
+import os
+import sys
+
+def get_password(service, username):
+    return None
+
+def set_password(service, username, password):
+    if password and any(password in arg for arg in sys.argv):
+        raise RuntimeError("token appeared in argv")
+    expect = os.environ.get("FLYCNS_TOKEN_SHA256", "")
+    got = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    if (service, username, got) != ("neuprint.janelia.org", "token", expect) or not expect:
+        raise RuntimeError("keychain write did not match")
+"""
+
+
+def t_setup_stores_token_through_venv(tmp):
+    """keyring is missing in this interpreter and present in a .venv. setup stores the token through that
+    interpreter on stdin, and creates no file."""
+    import hashlib
+    from flycns import windows as W
+    token = "v" * 40 + " \n"
+    stripped = "v" * 40
+    had_keyring = "keyring" in sys.modules
+    saved_keyring = sys.modules.get("keyring")
+    saved_expect = os.environ.get("FLYCNS_TOKEN_SHA256")
+    saved_pyc = os.environ.get("PYTHONDONTWRITEBYTECODE")
+    cwd = os.getcwd()
+    home_before = W.TOKEN_FILE.read_bytes() if W.TOKEN_FILE.exists() else None
+    problems = []
+
+    def note(flag, problem):
+        if not flag:
+            problems.append(problem)
+
+    try:
+        sys.modules["keyring"] = None
+        missing = False
+        try:
+            W.save_token(stripped)
+        except RuntimeError as e:
+            missing = ("keyring is not installed" in str(e) and "not written to disk" in str(e)
+                       and stripped not in str(e))
+        note(missing, "this interpreter should refuse to save when keyring is missing")
+
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        venv = tmp / "venv"
+        made = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        note(made.returncode == 0, "could not create a venv")
+        if made.returncode == 0:
+            py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            pure = subprocess.run([str(py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
+            note(pure.returncode == 0 and bool(pure.stdout.strip()), "could not find the venv site-packages")
+            if pure.returncode == 0 and pure.stdout.strip():
+                (Path(pure.stdout.strip()) / "keyring.py").write_text(_VEN_KEYRING, encoding="utf-8")
+                child = subprocess.run([str(py), "-c", "import keyring; print('ok')"],
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                note(child.returncode == 0 and child.stdout.strip() == "ok",
+                     "the venv interpreter should import keyring")
+                setup = _scripts_module("setup")
+                setup.VENV_PY = py
+                os.environ["FLYCNS_TOKEN_SHA256"] = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
+                before = {p.relative_to(tmp).as_posix() for p in tmp.rglob("*")}
+                stored, err = True, ""
+                try:
+                    setup.store_token_via_venv(token)
+                except RuntimeError as e:
+                    stored, err = False, str(e)
+                after = {p.relative_to(tmp).as_posix() for p in tmp.rglob("*")}
+                note(stored and stripped not in err, "storing through the venv on stdin should succeed")
+                note(before == after, "storing through the venv should create no file")
+                home_after = W.TOKEN_FILE.read_bytes() if W.TOKEN_FILE.exists() else None
+                note(home_before == home_after, "the legacy token file should stay untouched")
+    finally:
+        os.chdir(cwd)
+        if saved_expect is None:
+            os.environ.pop("FLYCNS_TOKEN_SHA256", None)
+        else:
+            os.environ["FLYCNS_TOKEN_SHA256"] = saved_expect
+        if saved_pyc is None:
+            os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        else:
+            os.environ["PYTHONDONTWRITEBYTECODE"] = saved_pyc
+        if had_keyring:
+            sys.modules["keyring"] = saved_keyring
+        else:
+            sys.modules.pop("keyring", None)
+    return (not problems), ("keyring missing here, present in the venv; token stored via stdin and no file created"
+                            if not problems else "; ".join(problems))
+
+
 _FP_RUN = """
 import sys, json, hashlib, numpy as np
 sys.path.insert(0, sys.argv[1])
@@ -1520,6 +1615,7 @@ def run_all():
                          ("phase-1b laterality and VNC group", t_phase1b_laterality_and_vnc_group),
                          ("menu input guards", lambda: t_menu_guards(tmp)),
                          ("token stays in the keychain", lambda: t_token_private(tmp)),
+                         ("setup stores the token through the venv", lambda: t_setup_stores_token_through_venv(tmp)),
                          ("messages use neutral wording", t_neutral_wording)]:
             try:
                 ok, msg = fn()
