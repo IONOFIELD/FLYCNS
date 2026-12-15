@@ -5,9 +5,13 @@ Windows platform layer. flycns runs on Windows; this module is the one place tha
   codegen_target()     the simulation engine: compiled ("cython", needs the free Microsoft C++
                        Build Tools) when a compiler works, else pure-Python ("numpy", slower,
                        same equations). FLYCNS_CODEGEN=cython|numpy forces one.
-  neuprint_token()     the neuPrint token from NEUPRINT_TOKEN or %USERPROFILE%\\.neuprint_token,
-                       read robustly (a file written by PowerShell's `echo > file` is UTF-16)
-  save_token()         writes that file readable by the current user only (restrict_token_file)
+  neuprint_token()     the neuPrint token from NEUPRINT_TOKEN, else NEUPRINT_APPLICATION_CREDENTIALS,
+                       else the OS keychain (service neuprint.janelia.org, username token), else the
+                       legacy %USERPROFILE%\\.neuprint_token file (read only, with a deprecation warning).
+                       A missing keyring package or keychain backend is skipped. The legacy file is
+                       still read in UTF-8, UTF-8 with BOM, or the UTF-16 PowerShell's `echo > file` writes.
+  save_token()         stores the token in that OS keychain. It never writes the token to disk.
+  restrict_token_file()  if a legacy token file is still present, makes it readable by the current user only
   keep_awake()         stop Windows sleeping during a long run (released when the process exits)
   open_path(p)         open a file or URL with its default Windows app
   unencoded_text_io()  finds text file I/O without an explicit encoding (used by the tests: on
@@ -19,6 +23,10 @@ import sys
 from pathlib import Path
 
 TOKEN_FILE = Path.home() / ".neuprint_token"
+# Same order as REACT-EEG fly-assets: FLYCNS's variable, then the one neuprint-python reads.
+TOKEN_ENV_VARS = ("NEUPRINT_TOKEN", "NEUPRINT_APPLICATION_CREDENTIALS")
+KEYCHAIN_SERVICE = "neuprint.janelia.org"
+KEYCHAIN_USERNAME = "token"
 _DONE = {}
 
 
@@ -70,15 +78,30 @@ def codegen_target():
     return target
 
 
-def neuprint_token():
-    """Token from NEUPRINT_TOKEN, else from the token file. Handles UTF-8, UTF-8 with BOM and the
-    UTF-16 that PowerShell 5's `echo x > file` writes. Returns '' if none."""
-    tok = os.environ.get("NEUPRINT_TOKEN", "").strip()
-    if tok:
-        return tok
-    if not TOKEN_FILE.exists():
+def _keychain_token():
+    """Token from the OS keychain, or None when keyring is missing, has no backend, or holds nothing.
+    Any failure here is skipped so lookup can continue; the token is never written."""
+    try:
+        import keyring
+    except ImportError:
+        return None
+    try:
+        value = keyring.get_password(KEYCHAIN_SERVICE, KEYCHAIN_USERNAME)
+    except Exception:
+        return None
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _read_token_file(path):
+    """Decode a legacy token file. UTF-8, UTF-8 with BOM, and the UTF-16 PowerShell 5 writes for
+    `echo token > file`. Returns '' if the file is missing or unreadable. Does not create or modify it."""
+    path = Path(path)
+    if not path.exists():
         return ""
-    raw = TOKEN_FILE.read_bytes()
+    raw = path.read_bytes()
     for enc in ("utf-16", "utf-8-sig") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "utf-16"):
         try:
             return "".join(raw.decode(enc).split())
@@ -87,21 +110,68 @@ def neuprint_token():
     return ""
 
 
+def lookup_token():
+    """(token, source). source is an environment-variable name, 'keyring', 'file', or ''.
+
+    Order: NEUPRINT_TOKEN, NEUPRINT_APPLICATION_CREDENTIALS, the OS keychain, then the legacy file.
+    The file is read only, and reading it prints a deprecation warning. A missing keyring package or
+    keychain backend is not an error."""
+    for name in TOKEN_ENV_VARS:
+        tok = os.environ.get(name, "").strip()
+        if tok:
+            return tok, name
+    cached = _keychain_token()
+    if cached:
+        return cached, "keyring"
+    tok = _read_token_file(TOKEN_FILE)
+    if not tok:
+        return "", ""
+    print("[token] WARNING: reading the neuPrint token from "
+          f"{TOKEN_FILE} is deprecated. It is read only and is no longer written. "
+          "Set NEUPRINT_TOKEN or NEUPRINT_APPLICATION_CREDENTIALS, or store it in the OS keychain "
+          f"(service {KEYCHAIN_SERVICE}, username {KEYCHAIN_USERNAME}).",
+          file=sys.stderr, flush=True)
+    return tok, "file"
+
+
+def neuprint_token():
+    """Token from NEUPRINT_TOKEN, else NEUPRINT_APPLICATION_CREDENTIALS, else the OS keychain
+    (service neuprint.janelia.org, username token), else the legacy token file. The file is read
+    only and prints a deprecation warning. A missing keyring package or keychain backend is skipped.
+    Returns '' if none."""
+    return lookup_token()[0]
+
+
+def _scrub(message, secret):
+    """Drop the token if a keychain backend echoed it into an error string."""
+    if secret and message and secret in message:
+        return message.replace(secret, "[redacted]")
+    return message
+
+
 def save_token(token, path=None):
-    """Write the token readable by the current user only: created with mode 0600 on Linux and macOS; on
-    Windows, inherited permissions are removed and only the current user is granted access (icacls)."""
-    path = Path(path or TOKEN_FILE)
-    data = "".join(token.split())
-    if os.name == "nt":
-        path.write_text(data, encoding="utf-8")
-    else:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-    ok, why = restrict_token_file(path)
-    if not ok:
-        print(f"[token] WARNING: could not restrict {path} to your user only: {why}", file=sys.stderr)
-    return path
+    """Store the token in the OS keychain (service neuprint.janelia.org, username token).
+
+    Never writes the token to disk. `path` is the old token-file argument and is ignored, so a caller
+    cannot create that file by passing one. Raises RuntimeError when keyring is not installed or the
+    keychain backend refuses the write; the message does not contain the token. Returns the keychain
+    service name."""
+    del path
+    data = "".join(str(token).split())
+    if not data:
+        raise RuntimeError("refusing to store an empty neuPrint token; nothing was written to disk")
+    try:
+        import keyring
+    except ImportError:
+        raise RuntimeError("keyring is not installed, so the neuPrint token was not saved and was not "
+                           "written to disk. Set NEUPRINT_TOKEN, or install keyring.") from None
+    try:
+        keyring.set_password(KEYCHAIN_SERVICE, KEYCHAIN_USERNAME, data)
+    except Exception as e:
+        detail = _scrub(str(e), data)[:200]
+        raise RuntimeError("the OS keychain refused the neuPrint token "
+                           f"({type(e).__name__}: {detail}); it was not written to disk") from None
+    return KEYCHAIN_SERVICE
 
 
 def restrict_token_file(path=None):

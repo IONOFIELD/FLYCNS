@@ -109,7 +109,8 @@ Most independent checks fail or are unresolved (`results/SUITE.md`, RESULTS.md).
    Setup asks for your **neuPrint token**, a free key for downloading the fly's wiring:
    1. Sign in at [neuprint.janelia.org](https://neuprint.janelia.org) with Google.
    2. Click **Account** and copy the token.
-   3. Paste it when setup asks.
+   3. Paste it when setup asks. Setup stores it in the OS keychain and does not write it to a file.
+      You can instead set `NEUPRINT_TOKEN` (or `NEUPRINT_APPLICATION_CREDENTIALS`).
 
    Setup then downloads the data, which takes about 5 minutes.
 5. Run it:
@@ -139,8 +140,11 @@ engine runs with identical results, about 4 times slower.
     python3 scripts/setup.py              # asks for the neuPrint token once, then downloads the data
     .venv/bin/python fly.py               # the menu
 
-- The token is saved to `~/.neuprint_token`, readable by your user only (mode 0600); or set the
-  `NEUPRINT_TOKEN` environment variable instead.
+- Setup installs `keyring` into the project's `.venv` (it is not part of the pinned `requirements.lock`)
+  and stores the token with that interpreter. The token goes to the OS keychain (service
+  `neuprint.janelia.org`, username `token`) and is never written to disk. `NEUPRINT_TOKEN`, then
+  `NEUPRINT_APPLICATION_CREDENTIALS`, overrides the keychain. A legacy `~/.neuprint_token` file is still
+  read, with a deprecation warning, and is not rewritten.
 - **Updating:** `git pull`, then `python3 scripts/setup.py`.
 - Keeping the computer awake during long runs is Windows-only; on Linux and macOS use your system's own
   setting (for example `caffeinate` on macOS) for menu options 7 and 51.
