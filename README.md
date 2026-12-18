@@ -111,6 +111,9 @@ Most independent checks fail or are unresolved (`results/SUITE.md`, RESULTS.md).
    2. Click **Account** and copy the token.
    3. Paste it when setup asks.
 
+   Setup keeps the token in Windows Credential Manager. For that it offers to install one small optional
+   package, `keyring`.
+
    Setup then downloads the data, which takes about 5 minutes.
 5. Run it:
 
@@ -139,8 +142,9 @@ engine runs with identical results, about 4 times slower.
     python3 scripts/setup.py              # asks for the neuPrint token once, then downloads the data
     .venv/bin/python fly.py               # the menu
 
-- The token is saved to `~/.neuprint_token`, readable by your user only (mode 0600); or set the
-  `NEUPRINT_TOKEN` environment variable instead.
+- The token is kept in the system keyring through the optional `keyring` package (setup offers to install
+  it); or set the `NEUPRINT_TOKEN` environment variable instead. A token in the older plain-text file
+  `~/.neuprint_token` is still read, with a warning, and is never written.
 - **Updating:** `git pull`, then `python3 scripts/setup.py`.
 - Keeping the computer awake during long runs is Windows-only; on Linux and macOS use your system's own
   setting (for example `caffeinate` on macOS) for menu options 7 and 51.

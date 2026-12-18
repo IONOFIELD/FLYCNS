@@ -10,11 +10,11 @@ ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
 sys.path.insert(0, str(ROOT))
 sys.path.insert(1, str(ROOT / "scripts"))
-from flycns.windows import console, load_token_into_env, open_path, open_text, TOKEN_FILE  # noqa: E402
+from flycns.windows import console, load_token_into_env, open_path, open_text, store_name  # noqa: E402
 from menu_guard import benchmark_script, safe_extract  # noqa: E402
 
 console()
-load_token_into_env()        # so the fetch scripts see the token saved by setup.cmd
+load_token_into_env()        # so the fetch scripts see the token stored by setup.cmd
 STATE = ROOT / ".flycns_state.json"
 state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {"cell": "DNp01"}
 
@@ -32,7 +32,7 @@ def status():
     have = lambda p: "yes" if Path(p).exists() else "no "
     t = os.environ.get("NEUPRINT_TOKEN", "")
     tok = "set" if (len(t) > 40 and "<" not in t and "token" not in t.lower()) else \
-          f"NOT SET. Run setup.cmd, which asks for it once and saves it to {TOKEN_FILE}"
+          f"NOT SET. Run setup.cmd, which asks for it once and keeps it in {store_name()}"
     suite = ""
     if Path("results/SUITE.md").exists():
         for line in Path("results/SUITE.md").read_text(encoding="utf-8").splitlines():
